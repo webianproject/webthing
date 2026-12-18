@@ -87,6 +87,25 @@ describe('Thing', () => {
       assert.deepEqual(thing.security, security);
     });
 
+    it('should parse and preserve a valid ID', () => {
+      const id = 'urn:example:test-thing';
+      const thing = new Thing({ ...partialTD, id });
+
+      assert.equal(thing.id, id);
+      assert.equal(thing.getThingDescription().id, id);
+    });
+
+    it('should reject invalid ID values', () => {
+      for (const id of [null, 42, '', 'not a URI']) {
+        assert.throws(
+          () => new Thing({ ...partialTD, id }),
+          (error) =>
+            error instanceof ValidationError &&
+            error.validationErrors.some(({ field }) => field === 'id'),
+        );
+      }
+    });
+
     it('should reject invalid security definitions', () => {
       for (const [securityDefinitions, expectedField] of [
         [null, 'securityDefinitions'],
@@ -146,6 +165,19 @@ describe('Thing', () => {
   });
 
   describe('getThingDescription', () => {
+    it('should use the Thing Description URL as the ID without a partial TD ID', () => {
+      const thing = new Thing({ title: 'Test Thing' });
+
+      assert.equal(
+        thing.getThingDescription('example.com:80', 'http').id,
+        'http://example.com/',
+      );
+      assert.equal(
+        thing.getThingDescription('example.com:443', 'https').id,
+        'https://example.com/',
+      );
+    });
+
     it('should return the Thing Description', () => {
       const thing = new Thing(partialTD);
       const td = thing.getThingDescription();

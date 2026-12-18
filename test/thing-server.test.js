@@ -9,6 +9,7 @@ import ThingServer from '../src/thing-server.js';
 
 describe('ThingServer', () => {
   const partialTD = {
+    id: 'urn:example:test-lamp',
     title: 'Test Lamp',
     description: 'A test lamp',
     properties: {
@@ -192,6 +193,7 @@ describe('ThingServer', () => {
       assert.strictEqual(response.status, 200);
       const td = await response.json();
       assert.strictEqual(td.title, 'Test Lamp');
+      assert.equal(td.id, 'urn:example:test-lamp');
       assert.equal(td['@context'], 'https://www.w3.org/2022/wot/td/v1.1');
       assert.deepEqual(td.forms.find(({ href }) => href === 'properties').op, [
         'readallproperties',
@@ -273,6 +275,199 @@ describe('ThingServer', () => {
 
       const [error] = await once(webSocket, 'error');
       assert.match(error.message, /Server sent no subprotocol/);
+    });
+  });
+
+  describe('Web Thing Protocol readproperty', () => {
+    it('should handle requests when the client omits the subprotocol', async () => {
+      const webSocket = new WebSocket(baseUrl.replace('http:', 'ws:'));
+
+      try {
+        await once(webSocket, 'open');
+        assert.equal(webSocket.protocol, '');
+        const responseEvent = once(webSocket, 'message');
+        webSocket.send(
+          JSON.stringify({
+            thingID: 'urn:example:test-lamp',
+            messageID: 'c370da58-69ae-4e83-bb5a-ac6cfb2fed54',
+            messageType: 'request',
+            operation: 'readproperty',
+            name: 'on',
+          }),
+        );
+
+        const [data] = await responseEvent;
+        const response = JSON.parse(data.toString());
+        assert.equal(response.operation, 'readproperty');
+        assert.equal(response.name, 'on');
+        assert.equal(response.value, true);
+      } finally {
+        webSocket.close();
+        await once(webSocket, 'close');
+      }
+    });
+
+    it('should return the property value and correlate the response', async () => {
+      const webSocket = new WebSocket(
+        baseUrl.replace('http:', 'ws:'),
+        'webthingprotocol',
+      );
+
+      try {
+        await once(webSocket, 'open');
+        const responseEvent = once(webSocket, 'message');
+        webSocket.send(
+          JSON.stringify({
+            thingID: 'urn:example:test-lamp',
+            messageID: 'c370da58-69ae-4e83-bb5a-ac6cfb2fed54',
+            messageType: 'request',
+            operation: 'readproperty',
+            name: 'on',
+            correlationID: '5afb752f-8be0-4a3c-8108-1327a6009cbd',
+          }),
+        );
+
+        const [data] = await responseEvent;
+        const response = JSON.parse(data.toString());
+        assert.equal(response.thingID, 'urn:example:test-lamp');
+        assert.match(
+          response.messageID,
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+        );
+        assert.equal(response.messageType, 'response');
+        assert.equal(response.operation, 'readproperty');
+        assert.equal(response.name, 'on');
+        assert.equal(response.value, true);
+        assert.equal(
+          response.correlationID,
+          '5afb752f-8be0-4a3c-8108-1327a6009cbd',
+        );
+        assert.ok(Number.isFinite(Date.parse(response.timestamp)));
+      } finally {
+        webSocket.close();
+        await once(webSocket, 'close');
+      }
+    });
+
+    it('should return not found and bad request errors for unreadable properties', async () => {
+      const webSocket = new WebSocket(
+        baseUrl.replace('http:', 'ws:'),
+        'webthingprotocol',
+      );
+
+      try {
+        await once(webSocket, 'open');
+        for (const [name, status, errorType] of [
+          [
+            'missing',
+            404,
+            'https://w3c.github.io/web-thing-protocol/errors#404',
+          ],
+          ['token', 400, 'https://w3c.github.io/web-thing-protocol/errors#400'],
+        ]) {
+          const responseEvent = once(webSocket, 'message');
+          webSocket.send(
+            JSON.stringify({
+              thingID: 'urn:example:test-lamp',
+              messageID: 'c370da58-69ae-4e83-bb5a-ac6cfb2fed54',
+              messageType: 'request',
+              operation: 'readproperty',
+              name,
+            }),
+          );
+          const [data] = await responseEvent;
+          const response = JSON.parse(data.toString());
+          assert.equal(response.operation, 'readproperty');
+          assert.equal(response.name, name);
+          assert.equal(response.error.status, status);
+          assert.equal(response.error.type, errorType);
+        }
+      } finally {
+        webSocket.close();
+        await once(webSocket, 'close');
+      }
+    });
+
+    it('should return an internal error when a property read fails', async () => {
+      server.thing.setPropertyReadHandler('on', async () => {
+        throw new Error('device unavailable');
+      });
+      const webSocket = new WebSocket(
+        baseUrl.replace('http:', 'ws:'),
+        'webthingprotocol',
+      );
+
+      try {
+        await once(webSocket, 'open');
+        const responseEvent = once(webSocket, 'message');
+        webSocket.send(
+          JSON.stringify({
+            thingID: 'urn:example:test-lamp',
+            messageID: 'c370da58-69ae-4e83-bb5a-ac6cfb2fed54',
+            messageType: 'request',
+            operation: 'readproperty',
+            name: 'on',
+          }),
+        );
+        const [data] = await responseEvent;
+        const response = JSON.parse(data.toString());
+        assert.equal(response.error.status, 500);
+        assert.equal(
+          response.error.type,
+          'https://w3c.github.io/web-thing-protocol/errors#500',
+        );
+        assert.equal(response.name, 'on');
+      } finally {
+        webSocket.close();
+        await once(webSocket, 'close');
+        server.thing.setPropertyReadHandler('on', async () => currentValue);
+      }
+    });
+
+    it('should use the Thing Description URL as thingID when no id is defined', async () => {
+      const thing = new Thing({
+        title: 'Thing Without an ID',
+        properties: { status: { type: 'string' } },
+      });
+      thing.setPropertyReadHandler('status', async () => 'ready');
+      const idlessServer = new ThingServer(thing);
+      idlessServer.start(0);
+
+      try {
+        await once(idlessServer.server, 'listening');
+        const address = idlessServer.server.address();
+        assert.ok(address && typeof address !== 'string');
+        const thingUrl = `http://127.0.0.1:${address.port}/`;
+        const tdResponse = await fetch(thingUrl);
+        assert.equal((await tdResponse.json()).id, thingUrl);
+        const webSocket = new WebSocket(
+          thingUrl.replace('http:', 'ws:'),
+          'webthingprotocol',
+        );
+
+        try {
+          await once(webSocket, 'open');
+          const responseEvent = once(webSocket, 'message');
+          webSocket.send(
+            JSON.stringify({
+              thingID: thingUrl,
+              messageID: 'c370da58-69ae-4e83-bb5a-ac6cfb2fed54',
+              messageType: 'request',
+              operation: 'readproperty',
+              name: 'status',
+            }),
+          );
+          const [data] = await responseEvent;
+          const response = JSON.parse(data.toString());
+          assert.equal(response.thingID, thingUrl);
+          assert.equal(response.value, 'ready');
+        } finally {
+          webSocket.close();
+          await once(webSocket, 'close');
+        }
+      } finally {
+        idlessServer.stop();
+      }
     });
   });
 

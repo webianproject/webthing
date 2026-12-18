@@ -30,6 +30,11 @@ class Thing extends EventEmitter {
   title = '';
 
   /**
+   * @type {string|undefined}
+   */
+  id;
+
+  /**
    * @type {Map<string, PropertyAffordance>}
    */
   properties = new Map();
@@ -78,6 +83,13 @@ class Thing extends EventEmitter {
 
     // Create an empty validation error to collect errors during parsing.
     let validationError = new ValidationError([]);
+
+    // Parse id member
+    try {
+      this.#parseIdMember(partialTD.id);
+    } catch (error) {
+      validationError.merge(error);
+    }
 
     // Parse base member
     try {
@@ -528,6 +540,40 @@ class Thing extends EventEmitter {
   }
 
   /**
+   * Parse id member.
+   *
+   * @param {string|undefined} id The Thing ID, if any, provided in the partial TD.
+   * @throws {ValidationError} A validation error.
+   */
+  #parseIdMember(id) {
+    if (id === undefined) {
+      return;
+    }
+
+    if (typeof id !== 'string') {
+      throw new ValidationError([
+        {
+          field: 'id',
+          description: 'id member is not a string',
+        },
+      ]);
+    }
+
+    try {
+      new URL(id);
+    } catch {
+      throw new ValidationError([
+        {
+          field: 'id',
+          description: 'id is not a valid URL',
+        },
+      ]);
+    }
+
+    this.id = id;
+  }
+
+  /**
    * Get Thing Description.
    *
    * @param {string|undefined} host The host at which the Thing is being served.
@@ -592,6 +638,13 @@ class Thing extends EventEmitter {
       thingDescription.base = `${protocol}://${host}/`;
     } else if (this.base) {
       thingDescription.base = this.base.href;
+    }
+    if (this.id !== undefined) {
+      thingDescription.id = this.id;
+    } else if (host) {
+      thingDescription.id = new URL('/', `${protocol}://${host}`).href;
+    } else if (this.base) {
+      thingDescription.id = this.base.href;
     }
     // If properties are defined then add a properties member
     if (Object.keys(properties).length > 0) {
