@@ -53,10 +53,12 @@ describe('ThingServer', () => {
   let server;
   let baseUrl;
   let currentValue = true;
+  let tokenValue = 'secret';
   let actionSignal;
 
   beforeEach(() => {
     currentValue = true;
+    tokenValue = 'secret';
   });
 
   before(async () => {
@@ -65,6 +67,9 @@ describe('ThingServer', () => {
     thing.setPropertyReadHandler('token', async () => 'secret');
     thing.setPropertyWriteHandler('on', async (value) => {
       currentValue = value;
+    });
+    thing.setPropertyWriteHandler('token', async (value) => {
+      tokenValue = value;
     });
     thing.setActionInvokeHandler('blink', async (input) => input);
     thing.setActionInvokeHandler('fade', async (input) => input);
@@ -467,6 +472,208 @@ describe('ThingServer', () => {
         }
       } finally {
         idlessServer.stop();
+      }
+    });
+  });
+
+  describe('Web Thing Protocol writeproperty', () => {
+    it('should write the property and return a correlated response', async () => {
+      const webSocket = new WebSocket(
+        baseUrl.replace('http:', 'ws:'),
+        'webthingprotocol',
+      );
+
+      try {
+        await once(webSocket, 'open');
+        const responseEvent = once(webSocket, 'message');
+        webSocket.send(
+          JSON.stringify({
+            thingID: 'urn:example:test-lamp',
+            messageID: '97d22676-6d45-4435-aef5-dd87467a0c44',
+            messageType: 'request',
+            operation: 'writeproperty',
+            name: 'on',
+            value: false,
+            correlationID: 'f6cf46a8-9c96-437e-8b53-925b7679a990',
+          }),
+        );
+
+        const [data] = await responseEvent;
+        const response = JSON.parse(data.toString());
+        assert.equal(currentValue, false);
+        assert.equal(response.thingID, 'urn:example:test-lamp');
+        assert.match(
+          response.messageID,
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+        );
+        assert.equal(response.messageType, 'response');
+        assert.equal(response.operation, 'writeproperty');
+        assert.equal(response.name, 'on');
+        assert.equal(response.value, false);
+        assert.equal(
+          response.correlationID,
+          'f6cf46a8-9c96-437e-8b53-925b7679a990',
+        );
+        assert.ok(Number.isFinite(Date.parse(response.timestamp)));
+      } finally {
+        webSocket.close();
+        await once(webSocket, 'close');
+      }
+    });
+
+    it('should omit the value when writing to a write-only property', async () => {
+      const webSocket = new WebSocket(
+        baseUrl.replace('http:', 'ws:'),
+        'webthingprotocol',
+      );
+
+      try {
+        await once(webSocket, 'open');
+        const responseEvent = once(webSocket, 'message');
+        webSocket.send(
+          JSON.stringify({
+            thingID: 'urn:example:test-lamp',
+            messageID: '97d22676-6d45-4435-aef5-dd87467a0c44',
+            messageType: 'request',
+            operation: 'writeproperty',
+            name: 'token',
+            value: 'updated secret',
+          }),
+        );
+
+        const [data] = await responseEvent;
+        const response = JSON.parse(data.toString());
+        assert.equal(tokenValue, 'updated secret');
+        assert.equal(response.operation, 'writeproperty');
+        assert.equal(response.name, 'token');
+        assert.equal(Object.hasOwn(response, 'value'), false);
+      } finally {
+        webSocket.close();
+        await once(webSocket, 'close');
+      }
+    });
+
+    it('should return not found and bad request errors', async () => {
+      const webSocket = new WebSocket(
+        baseUrl.replace('http:', 'ws:'),
+        'webthingprotocol',
+      );
+
+      try {
+        await once(webSocket, 'open');
+        for (const [request, status] of [
+          [{ name: 'missing', value: true }, 404],
+          [{ name: 'on', value: 'invalid' }, 400],
+          [{ name: 'on' }, 400],
+        ]) {
+          const responseEvent = once(webSocket, 'message');
+          webSocket.send(
+            JSON.stringify({
+              thingID: 'urn:example:test-lamp',
+              messageID: '97d22676-6d45-4435-aef5-dd87467a0c44',
+              messageType: 'request',
+              operation: 'writeproperty',
+              ...request,
+            }),
+          );
+          const [data] = await responseEvent;
+          const response = JSON.parse(data.toString());
+          assert.equal(response.operation, 'writeproperty');
+          assert.equal(response.error.status, status);
+          assert.equal(
+            response.error.type,
+            `https://w3c.github.io/web-thing-protocol/errors#${status}`,
+          );
+        }
+      } finally {
+        webSocket.close();
+        await once(webSocket, 'close');
+      }
+    });
+
+    it('should reject writes to read-only properties', async () => {
+      const readOnlyThing = new Thing({
+        title: 'Read-only Thing',
+        properties: { locked: { type: 'boolean', readOnly: true } },
+      });
+      let written = false;
+      readOnlyThing.setPropertyWriteHandler('locked', async () => {
+        written = true;
+      });
+      const readOnlyServer = new ThingServer(readOnlyThing);
+      readOnlyServer.start(0);
+
+      try {
+        await once(readOnlyServer.server, 'listening');
+        const address = readOnlyServer.server.address();
+        assert.ok(address && typeof address !== 'string');
+        const webSocket = new WebSocket(
+          `ws://127.0.0.1:${address.port}/`,
+          'webthingprotocol',
+        );
+
+        try {
+          await once(webSocket, 'open');
+          const responseEvent = once(webSocket, 'message');
+          webSocket.send(
+            JSON.stringify({
+              thingID: 'urn:example:read-only-thing',
+              messageID: '97d22676-6d45-4435-aef5-dd87467a0c44',
+              messageType: 'request',
+              operation: 'writeproperty',
+              name: 'locked',
+              value: true,
+            }),
+          );
+          const [data] = await responseEvent;
+          const response = JSON.parse(data.toString());
+          assert.equal(response.error.status, 400);
+          assert.equal(written, false);
+        } finally {
+          webSocket.close();
+          await once(webSocket, 'close');
+        }
+      } finally {
+        readOnlyServer.stop();
+      }
+    });
+
+    it('should return an internal error when a property write fails', async () => {
+      server.thing.setPropertyWriteHandler('on', async () => {
+        throw new Error('device unavailable');
+      });
+      const webSocket = new WebSocket(
+        baseUrl.replace('http:', 'ws:'),
+        'webthingprotocol',
+      );
+
+      try {
+        await once(webSocket, 'open');
+        const responseEvent = once(webSocket, 'message');
+        webSocket.send(
+          JSON.stringify({
+            thingID: 'urn:example:test-lamp',
+            messageID: '97d22676-6d45-4435-aef5-dd87467a0c44',
+            messageType: 'request',
+            operation: 'writeproperty',
+            name: 'on',
+            value: false,
+          }),
+        );
+        const [data] = await responseEvent;
+        const response = JSON.parse(data.toString());
+        assert.equal(response.error.status, 500);
+        assert.equal(
+          response.error.type,
+          'https://w3c.github.io/web-thing-protocol/errors#500',
+        );
+        assert.equal(response.name, 'on');
+      } finally {
+        webSocket.close();
+        await once(webSocket, 'close');
+        server.thing.setPropertyWriteHandler('on', async (value) => {
+          currentValue = value;
+        });
       }
     });
   });

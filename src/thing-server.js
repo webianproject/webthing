@@ -1,9 +1,9 @@
 import express from 'express';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { randomUUID } from 'node:crypto';
 import expressWs from 'express-ws';
 import SecuritySchemeFactory from './security-scheme-factory.js';
+import WebThingProtocolHandler from './web-thing-protocol-handler.js';
 
 /** @typedef {express.Request} Request */
 /** @typedef {express.Response} Response */
@@ -614,71 +614,10 @@ class ThingServer {
         this.thing.getThingDescription(host, protocol).id ??
         `${protocol}://${host}/`;
 
-      webSocket.on('message', async (data) => {
-        /** @type {import('./types.js').WebThingProtocolMessage} */
-        let message;
-        try {
-          message = JSON.parse(data.toString());
-        } catch {
-          return;
-        }
-
-        if (
-          message === null ||
-          typeof message !== 'object' ||
-          Array.isArray(message) ||
-          message.messageType !== 'request' ||
-          message.operation !== 'readproperty'
-        ) {
-          return;
-        }
-
-        const name = typeof message.name === 'string' ? message.name : '';
-        /** @type {import('./types.js').WebThingProtocolMessage} */
-        const response = {
-          thingID,
-          messageID: randomUUID(),
-          messageType: 'response',
-          operation: 'readproperty',
-          name,
-          ...(typeof message.correlationID === 'string'
-            ? { correlationID: message.correlationID }
-            : {}),
-        };
-
-        const property = this.thing.properties.get(name);
-        if (!property) {
-          response.error = {
-            status: 404,
-            type: 'https://w3c.github.io/web-thing-protocol/errors#404',
-            title: 'Not Found',
-            detail: `No property found with the name '${name}'`,
-          };
-        } else if (property.writeOnly === true) {
-          response.error = {
-            status: 400,
-            type: 'https://w3c.github.io/web-thing-protocol/errors#400',
-            title: 'Bad Request',
-            detail: `Property '${name}' is write-only`,
-          };
-        } else {
-          try {
-            response.value = await this.thing.readProperty(name);
-          } catch {
-            response.error = {
-              status: 500,
-              type: 'https://w3c.github.io/web-thing-protocol/errors#500',
-              title: 'Internal Server Error',
-              detail: `Reading the '${name}' property unexpectedly failed`,
-            };
-          }
-        }
-
-        response.timestamp = new Date().toISOString();
-        if (webSocket.readyState === webSocket.OPEN) {
-          webSocket.send(JSON.stringify(response));
-        }
-      });
+      const protocolHandler = new WebThingProtocolHandler(this.thing, thingID);
+      webSocket.on('message', (data) =>
+        protocolHandler.handleMessage(webSocket, data),
+      );
     });
 
     // Start listening on the requested port
